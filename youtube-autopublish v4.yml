@@ -1,0 +1,1449 @@
+name: YouTube Pro Auto-Publisher (AI + SEO + Fact-Check) hecho con antigravity
+
+on:
+  # Publicación automática programada (Lun, Mié, Vie a las 15:00 UTC)
+  schedule:
+    - cron: "0 15 * * 1,3,5"
+
+  # Ejecución manual bajo demanda desde la pestaña Actions
+  workflow_dispatch:
+    inputs:
+      topic:
+        description: "Tema específico (déjalo vacío para elegir tendencia verificada automáticamente)"
+        required: false
+        default: ""
+        type: string
+      niche:
+        description: "Nicho del canal (usado si el tema está vacío)"
+        required: false
+        default: "ciencia, tecnología, inteligencia artificial, descubrimientos e historia verificada"
+        type: string
+      language:
+        description: "Idioma del video (es o en)"
+        required: false
+        default: "es"
+        type: choice
+        options:
+          - es
+          - en
+      video_format:
+        description: "Formato de video: 16:9 (Horizontal Pro) o 9:16 (YouTube Shorts)"
+        required: false
+        default: "16:9"
+        type: choice
+        options:
+          - "16:9"
+          - "9:16"
+      tts_engine:
+        description: "Motor de voz: edge (gratis ilimitado + subtítulos por palabra) o gemini (Gemini 3.8 TTS + fallback)"
+        required: false
+        default: "edge"
+        type: choice
+        options:
+          - edge
+          - gemini
+      privacy_status:
+        description: "Visibilidad al publicar en YouTube"
+        required: false
+        default: "public"
+        type: choice
+        options:
+          - public
+          - unlisted
+          - private
+      enable_ambient_music:
+        description: "Añadir cama musical ambiental sutil libre de copyright (-28 LUFS)"
+        required: false
+        default: true
+        type: boolean
+      dry_run:
+        description: "Modo prueba: genera video y miniatura sin subir a YouTube"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: youtube-autopublish-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  produce-and-publish:
+    name: Investigar, Verificar, Producir y Publicar
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+
+    steps:
+      - name: Instalar FFmpeg y fuentes tipográficas profesionales
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg fonts-liberation fonts-dejavu-core fonts-ubuntu libass9
+          fc-cache -f
+
+      - name: Configurar Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Instalar dependencias Python
+        run: |
+          python -m pip install --upgrade pip -q
+          pip install -q \
+            "google-genai>=3.8.0" \
+            "edge-tts>=6.1.12" \
+            "requests>=2.32.0" \
+            "pillow>=10.4.0" \
+            "google-auth>=2.35.0" \
+            "google-auth-oauthlib>=1.2.1" \
+            "google-api-python-client>=2.150.0"
+
+      - name: Ejecutar pipeline completo de producción y publicación
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          PIXABAY_API_KEY: ${{ secrets.PIXABAY_API_KEY }}
+          YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
+          YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
+          YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
+          INPUT_TOPIC: ${{ github.event.inputs.topic || '' }}
+          INPUT_NICHE: ${{ github.event.inputs.niche || 'ciencia, tecnología, inteligencia artificial, descubrimientos e historia verificada' }}
+          INPUT_LANGUAGE: ${{ github.event.inputs.language || 'es' }}
+          INPUT_FORMAT: ${{ github.event.inputs.video_format || '16:9' }}
+          INPUT_TTS: ${{ github.event.inputs.tts_engine || 'edge' }}
+          INPUT_PRIVACY: ${{ github.event.inputs.privacy_status || 'public' }}
+          INPUT_MUSIC: ${{ inputs.enable_ambient_music != false }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run == true }}
+        run: |
+          cat <<'EOF' > /tmp/yt_pipeline.py
+          import asyncio
+          import base64
+          import datetime
+          import html
+          import io
+          import json
+          import math
+          import os
+          import re
+          import subprocess
+          import textwrap
+          import time
+          import urllib.parse
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          import edge_tts
+          import requests
+          from google import genai
+          from google.auth.transport.requests import Request
+          from google.oauth2.credentials import Credentials
+          from googleapiclient.discovery import build
+          from googleapiclient.errors import HttpError
+          from googleapiclient.http import MediaFileUpload
+          from PIL import Image, ImageDraw, ImageFont
+          from requests.adapters import HTTPAdapter
+          from urllib3.util.retry import Retry
+
+          WORKDIR = Path("/tmp/yt_studio")
+          WORKDIR.mkdir(parents=True, exist_ok=True)
+          SCENES_DIR = WORKDIR / "scenes"
+          SCENES_DIR.mkdir(exist_ok=True)
+
+          # --- Configuración desde variables de entorno ---
+          GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+          NVIDIA_API_KEY = os.environ.get("NVIDIA_API_KEY", "").strip()
+          CF_ACCOUNT_ID = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip()
+          CF_API_TOKEN = os.environ.get("CLOUDFLARE_API_TOKEN", "").strip()
+          PIXABAY_API_KEY = os.environ.get("PIXABAY_API_KEY", "").strip()
+          YT_CLIENT_ID = os.environ.get("YT_CLIENT_ID", "").strip()
+          YT_CLIENT_SECRET = os.environ.get("YT_CLIENT_SECRET", "").strip()
+          YT_REFRESH_TOKEN = os.environ.get("YT_REFRESH_TOKEN", "").strip()
+
+          TOPIC = os.environ.get("INPUT_TOPIC", "").strip()
+          NICHE = os.environ.get("INPUT_NICHE", "ciencia, tecnología, historia y descubrimientos").strip()
+          LANG = os.environ.get("INPUT_LANGUAGE", "es").strip().lower()
+          VIDEO_FORMAT = os.environ.get("INPUT_FORMAT", "16:9").strip()
+          TTS_ENGINE = os.environ.get("INPUT_TTS", "edge").strip().lower()
+          PRIVACY_STATUS = os.environ.get("INPUT_PRIVACY", "public").strip().lower()
+          ENABLE_MUSIC = os.environ.get("INPUT_MUSIC", "true").strip().lower() == "true"
+          DRY_RUN = os.environ.get("INPUT_DRY_RUN", "false").strip().lower() == "true"
+
+          IS_SHORTS = VIDEO_FORMAT == "9:16"
+          WIDTH, HEIGHT = (1080, 1920) if IS_SHORTS else (1920, 1080)
+          FPS = 30
+          HTTP_TIMEOUT = 45
+
+          HEADERS_UA = {
+              "User-Agent": "YouTubeProAutoPipeline/1.0 (+https://github.com/actions)"
+          }
+
+
+          def create_retrying_session(total_retries: int = 4, backoff_factor: float = 1.5) -> requests.Session:
+              session = requests.Session()
+              retry = Retry(
+                  total=total_retries,
+                  connect=total_retries,
+                  read=total_retries,
+                  status=total_retries,
+                  backoff_factor=backoff_factor,
+                  status_forcelist=[429, 500, 502, 503, 504],
+                  allowed_methods=["GET", "POST"],
+                  raise_on_status=False,
+              )
+              adapter = HTTPAdapter(max_retries=retry)
+              session.mount("https://", adapter)
+              session.mount("http://", adapter)
+              return session
+
+
+          HTTP = create_retrying_session()
+
+
+          def log(msg: str) -> None:
+              ts = datetime.datetime.now(datetime.timezone.utc).strftime("%H:%M:%S")
+              print(f"[{ts}] {msg}", flush=True)
+
+
+          def run_cmd(cmd: list[str], check: bool = True) -> subprocess.CompletedProcess:
+              proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+              if check and proc.returncode != 0:
+                  raise RuntimeError(f"Command failed ({' '.join(cmd[:6])}):\n{proc.stderr[-1500:]}")
+              return proc
+
+
+          def get_media_duration(path: Path) -> float:
+              proc = run_cmd([
+                  "ffprobe", "-v", "error", "-show_entries", "format=duration",
+                  "-of", "default=noprint_wrappers=1:nokey=1", str(path)
+              ])
+              return max(0.5, float(proc.stdout.strip()))
+
+
+          def find_bold_font() -> str:
+              candidates = [
+                  "/usr/share/fonts/truetype/ubuntu/Ubuntu-B.ttf",
+                  "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+                  "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+              ]
+              for path in candidates:
+                  if os.path.exists(path):
+                      return path
+              proc = run_cmd(["fc-match", "-f", "%{file}\n", "DejaVu Sans:bold"], check=False)
+              matched = proc.stdout.strip().splitlines()[0] if proc.stdout.strip() else ""
+              return matched if matched and os.path.exists(matched) else candidates[-1]
+
+
+          FONT_PATH = find_bold_font()
+
+
+          # =====================================================================
+          # 1. YOUTUBE AUTH & HISTORIAL PARA EVITAR TEMAS REPETIDOS
+          # =====================================================================
+          def get_youtube_service():
+              if not (YT_CLIENT_ID and YT_CLIENT_SECRET and YT_REFRESH_TOKEN):
+                  return None
+              creds = Credentials(
+                  token=None,
+                  refresh_token=YT_REFRESH_TOKEN,
+                  token_uri="https://oauth2.googleapis.com/token",
+                  client_id=YT_CLIENT_ID,
+                  client_secret=YT_CLIENT_SECRET,
+              )
+              creds.refresh(Request())
+              return build("youtube", "v3", credentials=creds, cache_discovery=False)
+
+
+          def refresh_youtube_credentials(youtube) -> None:
+              if not youtube:
+                  return
+              for attempt in range(1, 4):
+                  try:
+                      creds = getattr(youtube._http, "credentials", None)
+                      if creds:
+                          creds.refresh(Request())
+                          log("Token de acceso de YouTube refrescado correctamente.")
+                      return
+                  except Exception as exc:
+                      log(f"Aviso refrescando token de YouTube (intento {attempt}/3): {exc}")
+                      if attempt < 3:
+                          time.sleep(2 * attempt)
+
+
+          def fetch_recent_channel_titles(youtube) -> list[str]:
+              if not youtube:
+                  return []
+              try:
+                  ch = youtube.channels().list(part="contentDetails", mine=True).execute(num_retries=3)
+                  items = ch.get("items", [])
+                  if not items:
+                      return []
+                  uploads_id = items[0]["contentDetails"]["relatedPlaylists"]["uploads"]
+                  pl = youtube.playlistItems().list(
+                      part="snippet", playlistId=uploads_id, maxResults=15
+                  ).execute(num_retries=3)
+                  titles = [it["snippet"]["title"] for it in pl.get("items", [])]
+                  log(f"Últimos {len(titles)} títulos del canal recuperados para evitar duplicados.")
+                  return titles
+              except Exception as exc:
+                  log(f"Aviso: No se pudo leer historial del canal (scope limitado): {exc}")
+                  return []
+
+
+          # =====================================================================
+          # 2. INVESTIGACIÓN EN VIVO Y FUENTES VERIFICADAS
+          # =====================================================================
+          def fetch_google_news_rss(query: str, lang: str, limit: int = 8) -> list[dict]:
+              hl = "es-419" if lang == "es" else "en-US"
+              gl = "ES" if lang == "es" else "US"
+              ceid = "ES:es" if lang == "es" else "US:en"
+              q_enc = urllib.parse.quote_plus(query)
+              url = f"https://news.google.com/rss/search?q={q_enc}&hl={hl}&gl={gl}&ceid={ceid}"
+              results = []
+              try:
+                  resp = HTTP.get(url, headers=HEADERS_UA, timeout=20)
+                  resp.raise_for_status()
+                  root = ET.fromstring(resp.text)
+                  for item in root.findall(".//item")[:limit]:
+                      title = (item.findtext("title") or "").strip()
+                      link = (item.findtext("link") or "").strip()
+                      pub_date = (item.findtext("pubDate") or "").strip()
+                      source_el = item.find("source")
+                      source_name = source_el.text.strip() if source_el is not None and source_el.text else "Google News"
+                      desc = re.sub(r"<[^>]+>", " ", html.unescape(item.findtext("description") or ""))
+                      desc = re.sub(r"\s+", " ", desc).strip()[:300]
+                      if title and link:
+                          results.append({
+                              "title": title,
+                              "url": link,
+                              "source": source_name,
+                              "date": pub_date,
+                              "snippet": desc,
+                          })
+              except Exception as exc:
+                  log(f"Aviso Google News RSS ({query}): {exc}")
+              return results
+
+
+          def fetch_wikipedia_facts(query: str, lang: str, limit: int = 4) -> list[dict]:
+              wiki_lang = "es" if lang == "es" else "en"
+              results = []
+              try:
+                  search_url = f"https://{wiki_lang}.wikipedia.org/w/api.php"
+                  resp = HTTP.get(
+                      search_url,
+                      params={
+                          "action": "query",
+                          "list": "search",
+                          "srsearch": query,
+                          "format": "json",
+                          "srlimit": limit,
+                      },
+                      headers=HEADERS_UA,
+                      timeout=20,
+                  )
+                  resp.raise_for_status()
+                  hits = resp.json().get("query", {}).get("search", [])
+                  for hit in hits[:limit]:
+                      page_title = hit["title"]
+                      sum_url = f"https://{wiki_lang}.wikipedia.org/api/rest_v1/page/summary/{urllib.parse.quote(page_title)}"
+                      s_resp = HTTP.get(sum_url, headers=HEADERS_UA, timeout=15)
+                      if s_resp.status_code == 200:
+                          s_data = s_resp.json()
+                          extract = s_data.get("extract", "").strip()
+                          page_url = s_data.get("content_urls", {}).get("desktop", {}).get("page", "")
+                          if extract:
+                              results.append({
+                                  "title": page_title,
+                                  "url": page_url or f"https://{wiki_lang}.wikipedia.org/wiki/{urllib.parse.quote(page_title)}",
+                                  "source": f"Wikipedia ({wiki_lang})",
+                                  "date": datetime.date.today().isoformat(),
+                                  "snippet": extract[:900],
+                              })
+              except Exception as exc:
+                  log(f"Aviso Wikipedia ({query}): {exc}")
+              return results
+
+
+          def gather_live_research(topic: str, niche: str, lang: str) -> list[dict]:
+              queries = [topic] if topic else [niche.split(",")[0].strip(), niche]
+              sources = []
+              for q in queries[:2]:
+                  sources.extend(fetch_google_news_rss(q, lang=lang, limit=6))
+                  sources.extend(fetch_wikipedia_facts(q, lang=lang, limit=3))
+              seen = set()
+              unique = []
+              for s in sources:
+                  if s["url"] not in seen:
+                      seen.add(s["url"])
+                      unique.append(s)
+              log(f"Fuentes en vivo recopiladas: {len(unique)}")
+              return unique[:12]
+
+
+          # =====================================================================
+          # 3. GENERACIÓN DE GUION, SEO Y FACT-CHECK CON GEMINI 4 + NVIDIA NEMOTRON
+          # =====================================================================
+          PRODUCTION_SCHEMA = {
+              "type": "object",
+              "properties": {
+                  "chosen_topic": {"type": "string"},
+                  "seo_title": {"type": "string", "description": "Título viral y optimizado SEO <= 70 caracteres"},
+                  "seo_description": {"type": "string", "description": "Descripción SEO rica con resumen, fuentes y hashtags"},
+                  "tags": {
+                      "type": "array",
+                      "items": {"type": "string"},
+                      "description": "15 a 20 etiquetas SEO relevantes",
+                  },
+                  "category_id": {
+                      "type": "string",
+                      "description": "ID numérico de categoría de YouTube, ej: 28 (Ciencia/Tech), 27 (Educación), 24 (Entretenimiento), 25 (Noticias)",
+                  },
+                  "thumbnail_headline": {
+                      "type": "string",
+                      "description": "2 a 4 palabras en mayúsculas de alto impacto para la miniatura",
+                  },
+                  "thumbnail_badge": {
+                      "type": "string",
+                      "description": "Etiqueta corta 1-2 palabras, ej: VERIFICADO, 2026, NUEVO",
+                  },
+                  "thumbnail_image_prompt": {
+                      "type": "string",
+                      "description": "Prompt en inglés ultra detallado para generar imagen cinematográfica SIN texto",
+                  },
+                  "pinned_comment": {
+                      "type": "string",
+                      "description": "Primer comentario atractivo para generar debate en la audiencia",
+                  },
+                  "verified_sources": {
+                      "type": "array",
+                      "items": {
+                          "type": "object",
+                          "properties": {
+                              "claim": {"type": "string"},
+                              "source_name": {"type": "string"},
+                              "url": {"type": "string"},
+                          },
+                          "required": ["claim", "source_name", "url"],
+                      },
+                  },
+                  "scenes": {
+                      "type": "array",
+                      "items": {
+                          "type": "object",
+                          "properties": {
+                              "chapter_label": {"type": "string"},
+                              "narration": {"type": "string"},
+                              "pixabay_query": {
+                                  "type": "string",
+                                  "description": "2-4 palabras en inglés simples y visuales para buscar video stock en Pixabay",
+                              },
+                              "fallback_image_prompt": {
+                                  "type": "string",
+                                  "description": "Prompt en inglés para imagen IA si no hay video stock adecuado, sin texto",
+                              },
+                          },
+                          "required": ["chapter_label", "narration", "pixabay_query", "fallback_image_prompt"],
+                      },
+                  },
+              },
+              "required": [
+                  "chosen_topic", "seo_title", "seo_description", "tags",
+                  "category_id", "thumbnail_headline", "thumbnail_badge",
+                  "thumbnail_image_prompt", "pinned_comment", "verified_sources", "scenes"
+              ],
+          }
+
+
+          def extract_json_block(text: str) -> dict:
+              text = text.strip()
+              if text.startswith("```"):
+                  text = re.sub(r"^```(?:json)?\s*", "", text)
+                  text = re.sub(r"\s*```$", "", text)
+              start = text.find("{")
+              end = text.rfind("}")
+              if start != -1 and end != -1:
+                  text = text[start:end + 1]
+              return json.loads(text)
+
+
+          def call_nvidia_nim(messages: list[dict], temperature: float = 0.3) -> str:
+              if not NVIDIA_API_KEY:
+                  raise RuntimeError("NVIDIA_API_KEY no configurada")
+              models = [
+                  "nvidia/llama-3.3-nemotron-super-49b-v1.5",
+                  "nvidia/llama-3.1-nemotron-ultra-253b-v1",
+                  "nvidia/nemotron-3-nano-30b-a3b",
+              ]
+              last_err = None
+              for model in models:
+                  for attempt in range(1, 3):
+                      try:
+                          resp = HTTP.post(
+                              "https://integrate.api.nvidia.com/v1/chat/completions",
+                              headers={
+                                  "Authorization": f"Bearer {NVIDIA_API_KEY}",
+                                  "Content-Type": "application/json",
+                              },
+                              json={
+                                  "model": model,
+                                  "messages": messages,
+                                  "temperature": temperature,
+                                  "max_tokens": 4096,
+                              },
+                              timeout=90,
+                          )
+                          resp.raise_for_status()
+                          content = resp.json()["choices"][0]["message"]["content"]
+                          # Eliminar bloques <think>...</think> si el modelo Nemotron emite razonamiento
+                          content = re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL).strip()
+                          return content
+                      except Exception as exc:
+                          last_err = exc
+                          log(f"Aviso NVIDIA NIM ({model}, intento {attempt}/2): {exc}")
+                          if attempt < 2:
+                              time.sleep(2)
+              raise RuntimeError(f"NVIDIA NIM falló: {last_err}")
+
+
+          def generate_production_plan(
+              topic: str,
+              niche: str,
+              lang: str,
+              is_shorts: bool,
+              recent_titles: list[str],
+              live_sources: list[dict],
+          ) -> dict:
+              today_str = datetime.date.today().isoformat()
+              lang_name = "español neutro profesional" if lang == "es" else "clear engaging English"
+              scene_count = (
+                  "5 a 6 escenas rápidas (duración total ~45-55 segundos)"
+                  if is_shorts
+                  else "7 a 9 escenas bien estructuradas (duración total ~2.5 a 4 minutos)"
+              )
+              fmt_desc = (
+                  "YouTube Short vertical 9:16 (máximo 55 segundos, ritmo ágil, hook en los primeros 2 segundos)"
+                  if is_shorts
+                  else "Video horizontal profesional 16:9 (documental/divulgación de alta retención, hook poderoso + desarrollo + clímax + CTA)"
+              )
+              recent_str = "\n".join(f"- {t}" for t in recent_titles) if recent_titles else "Ninguno todavía"
+              sources_str = json.dumps(live_sources, ensure_ascii=False, indent=2) if live_sources else "Sin fuentes externas previas"
+              topic_line = topic if topic else f"Elige un tema fascinante, actual y verificable dentro del nicho: {niche}"
+
+              prompt = textwrap.dedent(f"""\
+                  Eres un productor ejecutivo de YouTube, periodista de verificación de datos (fact-checker) y especialista en SEO de alto rendimiento.
+                  Fecha actual: {today_str}
+                  Idioma del video: {lang_name}
+                  Formato: {fmt_desc}
+                  Tema solicitado: {topic_line}
+
+                  Títulos recientes del canal (NO repetir estos temas ni ángulos):
+                  {recent_str}
+
+                  Fuentes en vivo recopiladas (úsalas para verificar hechos y citar URLs reales):
+                  {sources_str}
+
+                  REGLAS ESTRICTAS DE CALIDAD Y VERACIDAD:
+                  1. CONTENIDO BIEN CONFIRMADO: Cada dato numérico, fecha, nombre propio o afirmación científica/histórica debe estar respaldado por las fuentes recopiladas o por búsqueda verificada. Nunca inventes estadísticas, estudios falsos ni URLs inventadas.
+                  2. RETENCIÓN Y HOOK: La Escena 1 debe abrir con un dato sorprendente, pregunta magnética o contraste real en los primeros 3 segundos (sin decir "Hola chicos, bienvenidos a mi canal").
+                  3. NARRACIÓN NATURAL PARA VOZ: Escribe para ser escuchado, con frases claras, ritmo humano, pausas naturales, sin emojis, sin corchetes ni etiquetas técnicas en `narration`.
+                  4. ESTRUCTURA: Genera {scene_count}.
+                  5. VISUALES PIXABAY: `pixabay_query` debe ir SIEMPRE en inglés con términos visuales concretos y genéricos que existan en bancos de video (ej: "galaxy stars space", "scientist laboratory microscope", "futuristic city night"), NUNCA nombres propios raros.
+                  6. MINIATURA: `thumbnail_image_prompt` en inglés, cinematográfico, alto contraste, iluminación dramática, composición limpia, SIN texto ni letras en la imagen. `thumbnail_headline` debe tener 2 a 4 palabras en mayúsculas que generen curiosidad honesta (sin clickbait mentiroso).
+                  7. SEO YOUTUBE: `seo_title` <= 68 caracteres con palabra clave principal al inicio. `tags` entre 15 y 20 palabras clave relevantes. `seo_description` debe incluir resumen atractivo, puntos clave y sección de Fuentes Verificadas.
+
+                  Devuelve exclusivamente JSON válido conforme al esquema solicitado.""")
+
+              plan = None
+              if GEMINI_API_KEY:
+                  client = genai.Client(api_key=GEMINI_API_KEY)
+                  for attempt in range(1, 4):
+                      try:
+                          kwargs = {
+                              "model": "gemini-4-hydrogen",
+                              "input": prompt,
+                              "response_format": {
+                                  "type": "text",
+                                  "mime_type": "application/json",
+                                  "schema": PRODUCTION_SCHEMA,
+                              },
+                          }
+                          log(f"Generando guion SEO con Gemini 4 Hydrogen (intento {attempt}/3)...")
+                          interaction = client.interactions.create(**kwargs)
+                          plan = extract_json_block(interaction.output_text)
+                          break
+                      except Exception as exc:
+                          log(f"Aviso Gemini (intento {attempt}/3): {exc}")
+                          if attempt < 3:
+                              time.sleep(4 * attempt)
+
+              if plan is None:
+                  log("Usando NVIDIA Nemotron como generador principal de respaldo...")
+                  raw = call_nvidia_nim([
+                      {"role": "system", "content": "Responde SOLO con JSON válido cumpliendo todas las claves requeridas."},
+                      {"role": "user", "content": prompt + "\n\nEsquema JSON requerido:\n" + json.dumps(PRODUCTION_SCHEMA, ensure_ascii=False)},
+                  ])
+                  plan = extract_json_block(raw)
+
+              if NVIDIA_API_KEY and plan:
+                  try:
+                      log("Ejecutando auditoría independiente de veracidad y SEO con NVIDIA Nemotron...")
+                      audit_prompt = textwrap.dedent(f"""\
+                          Audita este guion de YouTube contra las fuentes reales recopiladas y mejóralo SIN perder el formato JSON.
+                          Tareas obligatorias:
+                          1. Verifica que ninguna cifra, fecha o afirmación contradiga las fuentes reales. Si algún dato no está confirmado, reemplázalo por una formulación precisa y verificable.
+                          2. Haz el `seo_title` más magnético para CTR manteniendo veracidad total (<= 68 caracteres).
+                          3. Mejora la fluidez oral de `narration` en cada escena (sin emojis, sin marcadores raros).
+                          4. Asegúrate de que `verified_sources` solo contenga URLs reales de las fuentes dadas o dominios oficiales verificados.
+
+                          Fuentes reales:
+                          {sources_str}
+
+                          JSON actual:
+                          {json.dumps(plan, ensure_ascii=False)}
+
+                          Devuelve ÚNICAMENTE el JSON completo corregido con exactamente las mismas claves.""")
+                      audited_raw = call_nvidia_nim(
+                          [
+                              {"role": "system", "content": "Eres un editor jefe y fact-checker riguroso. Devuelve únicamente JSON válido."},
+                              {"role": "user", "content": audit_prompt},
+                          ],
+                          temperature=0.2,
+                      )
+                      audited_plan = extract_json_block(audited_raw)
+                      if (
+                          isinstance(audited_plan.get("scenes"), list)
+                          and len(audited_plan["scenes"]) >= 3
+                          and audited_plan.get("seo_title")
+                      ):
+                          plan = audited_plan
+                          log("Auditoría de NVIDIA Nemotron aplicada con éxito.")
+                  except Exception as exc:
+                      log(f"Aviso en auditoría NVIDIA Nemotron (se conserva guion Gemini): {exc}")
+
+              return plan
+
+
+          # =====================================================================
+          # 4. SÍNTESIS DE VOZ CON REINTENTOS (EDGE-TTS / GEMINI 3.8 TTS)
+          # =====================================================================
+          def split_text_chunks(text: str, max_words: int = 5) -> list[str]:
+              words = text.split()
+              chunks = []
+              for i in range(0, len(words), max_words):
+                  chunks.append(" ".join(words[i:i + max_words]))
+              return chunks or [text]
+
+
+          async def synthesize_edge_scene(text: str, out_mp3: Path, lang: str) -> list[dict]:
+              voice = "es-MX-JorgeNeural" if lang == "es" else "en-US-AndrewMultilingualNeural"
+              communicate = edge_tts.Communicate(text, voice=voice, rate="+4%", pitch="+0Hz")
+              word_events = []
+              with open(out_mp3, "wb") as audio_file:
+                  async for chunk in communicate.stream():
+                      if chunk["type"] == "audio":
+                          audio_file.write(chunk["data"])
+                      elif chunk["type"] == "WordBoundary":
+                          start_s = chunk["offset"] / 10_000_000.0
+                          dur_s = chunk["duration"] / 10_000_000.0
+                          word_events.append({
+                              "text": chunk["text"],
+                              "start": start_s,
+                              "end": start_s + max(0.08, dur_s),
+                          })
+
+              if not word_events:
+                  dur = get_media_duration(out_mp3)
+                  chunks = split_text_chunks(text, max_words=3 if IS_SHORTS else 5)
+                  step = dur / len(chunks)
+                  return [
+                      {"text": c, "start": i * step, "end": (i + 1) * step}
+                      for i, c in enumerate(chunks)
+                  ]
+
+              cues = []
+              group_size = 3 if IS_SHORTS else 5
+              for i in range(0, len(word_events), group_size):
+                  grp = word_events[i:i + group_size]
+                  cues.append({
+                      "text": " ".join(w["text"] for w in grp),
+                      "start": grp[0]["start"],
+                      "end": grp[-1]["end"],
+                  })
+              return cues
+
+
+          def synthesize_gemini_scene(text: str, out_wav: Path, lang: str) -> list[dict]:
+              tts_client = genai.Client(
+                  api_key=GEMINI_API_KEY,
+                  http_options={"api_version": "v1beta"},
+              )
+              style = (
+                  "authoritative, clear, engaging documentary narrator in neutral Spanish"
+                  if lang == "es"
+                  else "authoritative, clear, engaging documentary narrator"
+              )
+              interaction = tts_client.interactions.create(
+                  model="gemini-3.8-flash-tts",
+                  input=[{
+                      "type": "user_input",
+                      "content": [{
+                          "type": "text",
+                          "text": text,
+                          "annotations": [{
+                              "type": "speech_metadata",
+                              "style": style,
+                          }],
+                      }],
+                  }],
+                  response_format={"type": "audio"},
+                  generation_config={"speech_config": [{"voice": "Charon"}]},
+              )
+              audio_bytes = base64.b64decode(interaction.output_audio.data)
+              out_wav.write_bytes(audio_bytes)
+              dur = get_media_duration(out_wav)
+              chunks = split_text_chunks(text, max_words=3 if IS_SHORTS else 5)
+              total_chars = sum(len(c) for c in chunks) or 1
+              cues = []
+              cursor = 0.0
+              for c in chunks:
+                  slice_dur = dur * (len(c) / total_chars)
+                  cues.append({"text": c, "start": cursor, "end": cursor + slice_dur})
+                  cursor += slice_dur
+              return cues
+
+
+          def generate_scene_audio(idx: int, narration: str, lang: str) -> tuple[Path, float, list[dict]]:
+              clean_text = re.sub(r"\s+", " ", narration).strip()
+              raw_audio = SCENES_DIR / f"voice_{idx:02d}_raw.mp3"
+              master_wav = SCENES_DIR / f"voice_{idx:02d}.wav"
+
+              cues = None
+              if TTS_ENGINE == "gemini" and GEMINI_API_KEY:
+                  for attempt in range(1, 3):
+                      try:
+                          wav_tmp = SCENES_DIR / f"voice_{idx:02d}_gem.wav"
+                          cues = synthesize_gemini_scene(clean_text, wav_tmp, lang)
+                          raw_audio = wav_tmp
+                          break
+                      except Exception as exc:
+                          log(f"Aviso Gemini TTS escena {idx} (intento {attempt}/2): {exc}")
+                          time.sleep(2)
+
+              if cues is None:
+                  last_exc = None
+                  for attempt in range(1, 5):
+                      try:
+                          cues = asyncio.run(synthesize_edge_scene(clean_text, raw_audio, lang))
+                          break
+                      except Exception as exc:
+                          last_exc = exc
+                          log(f"Reintentando voz Edge-TTS escena {idx} (intento {attempt}/4): {exc}")
+                          time.sleep(2 * attempt)
+                  if cues is None:
+                      raise RuntimeError(f"Error generando voz en escena {idx}: {last_exc}")
+
+              run_cmd([
+                  "ffmpeg", "-y", "-i", str(raw_audio),
+                  "-af", "highpass=f=75,acompressor=threshold=-18dB:ratio=3:attack=10:release=120,apad=pad_dur=0.25",
+                  "-ar", "48000", "-ac", "2", str(master_wav)
+              ])
+              dur = get_media_duration(master_wav)
+              return master_wav, dur, cues
+
+
+          # =====================================================================
+          # 5. VISUALES DE ALTA CALIDAD (PIXABAY VIDEO -> PIXABAY PHOTO -> FLUX)
+          # =====================================================================
+          def generate_cloudflare_flux_image(prompt: str, out_path: Path) -> bool:
+              if not (CF_ACCOUNT_ID and CF_API_TOKEN):
+                  return False
+              for attempt in range(1, 3):
+                  try:
+                      url = f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/ai/run/@cf/black-forest-labs/flux-1-schnell"
+                      resp = HTTP.post(
+                          url,
+                          headers={
+                              "Authorization": f"Bearer {CF_API_TOKEN}",
+                              "Content-Type": "application/json",
+                          },
+                          json={"prompt": prompt, "steps": 6},
+                          timeout=90,
+                      )
+                      resp.raise_for_status()
+                      ctype = resp.headers.get("Content-Type", "")
+                      if "application/json" in ctype:
+                          data = resp.json()
+                          b64_img = data.get("result", {}).get("image")
+                          if not b64_img:
+                              return False
+                          img_bytes = base64.b64decode(b64_img)
+                      else:
+                          img_bytes = resp.content
+                      img = Image.open(io.BytesIO(img_bytes)).convert("RGB")
+                      img.save(out_path, format="JPEG", quality=95)
+                      return True
+                  except Exception as exc:
+                      log(f"Aviso Cloudflare Flux (intento {attempt}/2): {exc}")
+                      if attempt < 2:
+                          time.sleep(2)
+              return False
+
+
+          def download_pixabay_video(query: str, out_mp4: Path, used_ids: set[int]) -> bool:
+              if not PIXABAY_API_KEY:
+                  return False
+              terms = [query, " ".join(query.split()[:2]), "abstract technology"]
+              for q in terms:
+                  try:
+                      resp = HTTP.get(
+                          "https://pixabay.com/api/videos/",
+                          params={
+                              "key": PIXABAY_API_KEY,
+                              "q": q,
+                              "per_page": 12,
+                              "safesearch": "true",
+                          },
+                          timeout=25,
+                      )
+                      resp.raise_for_status()
+                      hits = resp.json().get("hits", [])
+                      for hit in hits:
+                          vid_id = hit.get("id")
+                          if vid_id in used_ids:
+                              continue
+                          vids = hit.get("videos", {})
+                          cand = vids.get("large") or vids.get("medium") or vids.get("small")
+                          if cand and cand.get("url"):
+                              for dl_attempt in range(1, 4):
+                                  try:
+                                      v_resp = HTTP.get(cand["url"], stream=True, timeout=HTTP_TIMEOUT)
+                                      v_resp.raise_for_status()
+                                      with open(out_mp4, "wb") as f:
+                                          for chunk in v_resp.iter_content(chunk_size=1024 * 64):
+                                              if chunk:
+                                                  f.write(chunk)
+                                      used_ids.add(vid_id)
+                                      return True
+                                  except Exception as dl_exc:
+                                      log(f"Reintentando descarga clip Pixabay ({dl_attempt}/3): {dl_exc}")
+                                      time.sleep(2 * dl_attempt)
+                  except Exception as exc:
+                      log(f"Aviso Pixabay video ({q}): {exc}")
+              return False
+
+
+          def download_pixabay_image(query: str, out_jpg: Path) -> bool:
+              if not PIXABAY_API_KEY:
+                  return False
+              try:
+                  resp = HTTP.get(
+                      "https://pixabay.com/api/",
+                      params={
+                          "key": PIXABAY_API_KEY,
+                          "q": query,
+                          "image_type": "photo",
+                          "orientation": "vertical" if IS_SHORTS else "horizontal",
+                          "min_width": 1080,
+                          "per_page": 8,
+                          "safesearch": "true",
+                      },
+                      timeout=25,
+                  )
+                  resp.raise_for_status()
+                  hits = resp.json().get("hits", [])
+                  if hits:
+                      img_url = hits[0].get("largeImageURL") or hits[0].get("webformatURL")
+                      if img_url:
+                          r = HTTP.get(img_url, timeout=30)
+                          r.raise_for_status()
+                          out_jpg.write_bytes(r.content)
+                          return True
+              except Exception as exc:
+                  log(f"Aviso Pixabay foto ({query}): {exc}")
+              return False
+
+
+          def build_scene_video_clip(
+              idx: int,
+              duration: float,
+              query: str,
+              fallback_prompt: str,
+              used_video_ids: set[int],
+          ) -> Path:
+              raw_vid = SCENES_DIR / f"raw_{idx:02d}.mp4"
+              raw_img = SCENES_DIR / f"raw_{idx:02d}.jpg"
+              norm_vid = SCENES_DIR / f"norm_{idx:02d}.mp4"
+
+              vf_base = (
+                  f"scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=increase,"
+                  f"crop={WIDTH}:{HEIGHT},setsar=1,fps={FPS},"
+                  "eq=contrast=1.06:saturation=1.12:brightness=-0.02,"
+                  "vignette=PI/6,format=yuv420p"
+              )
+
+              if download_pixabay_video(query, raw_vid, used_video_ids):
+                  run_cmd([
+                      "ffmpeg", "-y", "-stream_loop", "-1", "-i", str(raw_vid),
+                      "-t", f"{duration:.3f}", "-an", "-vf", vf_base,
+                      "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                      "-video_track_timescale", "90000",
+                      str(norm_vid),
+                  ])
+                  return norm_vid
+
+              got_img = generate_cloudflare_flux_image(
+                  f"{fallback_prompt}, ultra realistic, 8k cinematic lighting, no text",
+                  raw_img,
+              )
+              if not got_img:
+                  got_img = download_pixabay_image(query, raw_img)
+
+              if not got_img:
+                  im = Image.new("RGB", (WIDTH, HEIGHT), (14, 18, 30))
+                  im.save(raw_img)
+
+              frames = max(30, int(math.ceil(duration * FPS)))
+              vf_kenburns = (
+                  f"scale=2400:-1,zoompan=z='min(zoom+0.0008,1.15)':"
+                  f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+                  f"d={frames}:s={WIDTH}x{HEIGHT}:fps={FPS},"
+                  "eq=contrast=1.05:saturation=1.10,vignette=PI/6,format=yuv420p"
+              )
+              run_cmd([
+                  "ffmpeg", "-y", "-loop", "1", "-i", str(raw_img),
+                  "-t", f"{duration:.3f}", "-an", "-vf", vf_kenburns,
+                  "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                  "-video_track_timescale", "90000",
+                  str(norm_vid),
+              ])
+              return norm_vid
+
+
+          # =====================================================================
+          # 6. SUBTÍTULOS PROFESIONALES (.ASS + .SRT PARA SEO DE YOUTUBE)
+          # =====================================================================
+          def fmt_ass_time(sec: float) -> str:
+              sec = max(0.0, sec)
+              h = int(sec // 3600)
+              m = int((sec % 3600) // 60)
+              s = sec % 60
+              return f"{h}:{m:02d}:{s:05.2f}"
+
+
+          def fmt_srt_time(sec: float) -> str:
+              sec = max(0.0, sec)
+              h = int(sec // 3600)
+              m = int((sec % 3600) // 60)
+              s = int(sec % 60)
+              ms = int(round((sec - int(sec)) * 1000)) % 1000
+              return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+
+
+          def generate_subtitles_and_chapters(
+              scene_records: list[dict],
+              ass_path: Path,
+              srt_path: Path,
+          ) -> list[tuple[float, str]]:
+              font_size = 76 if IS_SHORTS else 54
+              margin_v = 340 if IS_SHORTS else 72
+              chapter_size = 38 if IS_SHORTS else 30
+              chapter_margin_v = 130 if IS_SHORTS else 44
+
+              ass_header = textwrap.dedent(f"""\
+                  [Script Info]
+                  Title: YouTube Auto Subtitles
+                  ScriptType: v4.00+
+                  PlayResX: {WIDTH}
+                  PlayResY: {HEIGHT}
+                  WrapStyle: 2
+                  ScaledBorderAndShadow: yes
+
+                  [V4+ Styles]
+                  Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+                  Style: Default,DejaVu Sans,{font_size},&H00FFFFFF,&H0000FFFF,&H00000000,&H99000000,-1,0,0,0,100,100,0,0,1,4,2,2,60,60,{margin_v},1
+                  Style: Chapter,DejaVu Sans,{chapter_size},&H0000E5FF,&H00FFFFFF,&H00000000,&HB010141E,-1,0,0,0,100,100,1,0,3,2,0,7,48,48,{chapter_margin_v},1
+
+                  [Events]
+                  Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+              """)
+              ass_lines = [ass_header]
+              srt_lines = []
+              srt_idx = 1
+              chapters = []
+
+              for rec in scene_records:
+                  t0 = rec["global_start"]
+                  label = rec["chapter_label"].strip()
+                  chapters.append((t0, label))
+                  ch_end = min(t0 + 3.5, t0 + rec["duration"] - 0.1)
+                  if ch_end > t0 + 0.5 and label:
+                      ass_lines.append(
+                          f"Dialogue: 1,{fmt_ass_time(t0)},{fmt_ass_time(ch_end)},Chapter,,0,0,0,,{{\\fad(200,250)}}{label.upper()}"
+                      )
+
+                  for cue in rec["cues"]:
+                      cs = t0 + cue["start"]
+                      ce = min(t0 + rec["duration"] - 0.05, t0 + cue["end"] + 0.12)
+                      if ce <= cs:
+                          ce = cs + 0.35
+                      txt = cue["text"].replace("\n", " ").strip()
+                      if not txt:
+                          continue
+                      ass_lines.append(
+                          f"Dialogue: 0,{fmt_ass_time(cs)},{fmt_ass_time(ce)},Default,,0,0,0,,{txt}"
+                      )
+                      srt_lines.append(f"{srt_idx}\n{fmt_srt_time(cs)} --> {fmt_srt_time(ce)}\n{txt}\n")
+                      srt_idx += 1
+
+              ass_path.write_text("\n".join(ass_lines), encoding="utf-8")
+              srt_path.write_text("\n".join(srt_lines), encoding="utf-8")
+              return chapters
+
+
+          # =====================================================================
+          # 7. ENSAMBLAJE FINAL DE VIDEO + MASTERIZACIÓN -14 LUFS
+          # =====================================================================
+          def assemble_final_video(
+              scene_records: list[dict],
+              ass_path: Path,
+              final_mp4: Path,
+          ) -> float:
+              audio_list = WORKDIR / "audio_list.txt"
+              audio_list.write_text(
+                  "\n".join(f"file '{rec['audio_path']}'" for rec in scene_records),
+                  encoding="utf-8",
+              )
+              voice_full = WORKDIR / "voice_full.wav"
+              run_cmd([
+                  "ffmpeg", "-y", "-f", "concat", "-safe", "0",
+                  "-i", str(audio_list), "-c", "copy", str(voice_full)
+              ])
+              total_dur = get_media_duration(voice_full)
+
+              video_list = WORKDIR / "video_list.txt"
+              video_list.write_text(
+                  "\n".join(f"file '{rec['video_path']}'" for rec in scene_records),
+                  encoding="utf-8",
+              )
+              video_silent = WORKDIR / "video_silent.mp4"
+              run_cmd([
+                  "ffmpeg", "-y", "-f", "concat", "-safe", "0",
+                  "-i", str(video_list), "-c", "copy", str(video_silent)
+              ])
+
+              mixed_audio = WORKDIR / "audio_master.wav"
+              if ENABLE_MUSIC:
+                  pad_expr = (
+                      "0.35*sin(2*PI*130.81*t)+0.25*sin(2*PI*196.00*t)+"
+                      "0.20*sin(2*PI*246.94*t)+0.20*sin(2*PI*329.63*t)"
+                  )
+                  fade_out_st = max(0.0, total_dur - 2.0)
+                  run_cmd([
+                      "ffmpeg", "-y",
+                      "-i", str(voice_full),
+                      "-f", "lavfi", "-t", f"{total_dur:.3f}",
+                      "-i", f"aevalsrc={pad_expr}:s=48000:channel_layout=stereo",
+                      "-filter_complex",
+                      f"[1:a]lowpass=f=480,volume=0.045,afade=t=in:st=0:d=1.5,afade=t=out:st={fade_out_st:.2f}:d=2[bg];"
+                      "[0:a][bg]amix=inputs=2:duration=first:dropout_transition=2,"
+                      "loudnorm=I=-14:TP=-1.5:LRA=11[aout]",
+                      "-map", "[aout]", "-ar", "48000", "-ac", "2", str(mixed_audio),
+                  ])
+              else:
+                  run_cmd([
+                      "ffmpeg", "-y", "-i", str(voice_full),
+                      "-af", "loudnorm=I=-14:TP=-1.5:LRA=11",
+                      "-ar", "48000", "-ac", "2", str(mixed_audio),
+                  ])
+
+              ass_escaped = str(ass_path).replace(":", "\\:")
+              run_cmd([
+                  "ffmpeg", "-y",
+                  "-i", str(video_silent),
+                  "-i", str(mixed_audio),
+                  "-vf", f"ass={ass_escaped}",
+                  "-c:v", "libx264", "-profile:v", "high", "-level:v", "4.2",
+                  "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
+                  "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
+                  "-shortest", str(final_mp4),
+              ])
+              return get_media_duration(final_mp4)
+
+
+          # =====================================================================
+          # 8. MINIATURA PROFESIONAL 1280x720 (< 2 MB)
+          # =====================================================================
+          def create_professional_thumbnail(
+              prompt: str,
+              headline: str,
+              badge: str,
+              fallback_query: str,
+              out_thumb: Path,
+          ) -> None:
+              bg_path = WORKDIR / "thumb_bg.jpg"
+              ok = generate_cloudflare_flux_image(
+                  f"{prompt}, dramatic high contrast YouTube thumbnail background, vibrant colors, sharp focus, 8k, no text, no words, no letters",
+                  bg_path,
+              )
+              if not ok:
+                  ok = download_pixabay_image(fallback_query, bg_path)
+              if ok:
+                  img = Image.open(bg_path).convert("RGB")
+              else:
+                  img = Image.new("RGB", (1280, 720), (18, 24, 42))
+
+              tw, th = 1280, 720
+              ratio = max(tw / img.width, th / img.height)
+              img = img.resize((int(img.width * ratio), int(img.height * ratio)), Image.Resampling.LANCZOS)
+              left = (img.width - tw) // 2
+              top = (img.height - th) // 2
+              img = img.crop((left, top, left + tw, top + th)).convert("RGBA")
+
+              overlay = Image.new("RGBA", (tw, th), (0, 0, 0, 0))
+              ov_draw = ImageDraw.Draw(overlay)
+              for x in range(tw):
+                  alpha = int(205 * max(0.0, 1.0 - (x / (tw * 0.78))))
+                  ov_draw.line([(x, 0), (x, th)], fill=(8, 12, 22, alpha))
+              for y in range(int(th * 0.55), th):
+                  alpha = int(175 * ((y - th * 0.55) / (th * 0.45)))
+                  ov_draw.line([(0, y), (tw, y)], fill=(5, 8, 15, alpha))
+              img = Image.alpha_composite(img, overlay)
+              draw = ImageDraw.Draw(img)
+
+              draw.rectangle([0, 0, 18, th], fill=(255, 200, 0, 255))
+
+              badge_txt = (badge or "VERIFICADO").upper().strip()[:18]
+              badge_font = ImageFont.truetype(FONT_PATH, 34)
+              bb = draw.textbbox((0, 0), badge_txt, font=badge_font)
+              bw, bh = bb[2] - bb[0], bb[3] - bb[1]
+              bx, by = 64, 64
+              draw.rounded_rectangle([bx, by, bx + bw + 36, by + bh + 22], radius=12, fill=(230, 33, 23, 255))
+              draw.text((bx + 18, by + 8), badge_txt, font=badge_font, fill=(255, 255, 255, 255))
+
+              clean_head = (headline or "DATO CLAVE").upper().strip()
+              words = clean_head.split()
+              lines = []
+              cur = []
+              for w in words:
+                  cur.append(w)
+                  if len(" ".join(cur)) > 12:
+                      if len(cur) > 1:
+                          cur.pop()
+                          lines.append(" ".join(cur))
+                          cur = [w]
+                      else:
+                          lines.append(" ".join(cur))
+                          cur = []
+              if cur:
+                  lines.append(" ".join(cur))
+              lines = lines[:3]
+
+              title_size = 112 if len(lines) <= 2 else 92
+              while title_size > 54:
+                  test_font = ImageFont.truetype(FONT_PATH, title_size)
+                  max_w = max(draw.textbbox((0, 0), ln, font=test_font)[2] for ln in lines)
+                  if max_w <= tw - 140:
+                      break
+                  title_size -= 6
+              title_font = ImageFont.truetype(FONT_PATH, title_size)
+
+              y_cursor = 180
+              for i, line in enumerate(lines):
+                  color = (255, 215, 0, 255) if i == len(lines) - 1 else (255, 255, 255, 255)
+                  draw.text((68, y_cursor + 6), line, font=title_font, fill=(0, 0, 0, 220))
+                  draw.text(
+                      (64, y_cursor),
+                      line,
+                      font=title_font,
+                      fill=color,
+                      stroke_width=8,
+                      stroke_fill=(0, 0, 0, 255),
+                  )
+                  y_cursor += int(title_size * 1.18)
+
+              final_rgb = img.convert("RGB")
+              for q in (94, 88, 80, 72):
+                  final_rgb.save(out_thumb, format="JPEG", quality=q, optimize=True)
+                  if out_thumb.stat().st_size < 1_900_000:
+                      break
+              log(f"Miniatura generada: {out_thumb.stat().st_size // 1024} KB")
+
+
+          # =====================================================================
+          # 9. PUBLICACIÓN EN YOUTUBE + SEO + SUBTÍTULOS + COMENTARIO FIJADO
+          # =====================================================================
+          def format_chapter_ts(sec: float) -> str:
+              m = int(sec // 60)
+              s = int(sec % 60)
+              return f"{m:02d}:{s:02d}"
+
+
+          def build_full_seo_description(plan: dict, chapters: list[tuple[float, str]]) -> str:
+              parts = [plan.get("seo_description", "").strip(), ""]
+              if chapters and not IS_SHORTS:
+                  parts.append("⏱️ CAPÍTULOS:")
+                  for ts, label in chapters:
+                      parts.append(f"{format_chapter_ts(ts)} - {label}")
+                  parts.append("")
+              sources = plan.get("verified_sources", [])
+              if sources:
+                  parts.append("🔎 FUENTES VERIFICADAS:")
+                  for src in sources[:6]:
+                      parts.append(f"• {src.get('source_name', 'Fuente')}: {src.get('url', '')}")
+                  parts.append("")
+              hashtags = " ".join(
+                  f"#{re.sub(r'[^a-zA-Z0-9áéíóúÁÉÍÓÚñÑ]', '', t)}"
+                  for t in plan.get("tags", [])[:5]
+                  if t.strip()
+              )
+              if IS_SHORTS:
+                  hashtags = f"#Shorts {hashtags}".strip()
+              if hashtags:
+                  parts.append(hashtags)
+              return "\n".join(parts)[:4900]
+
+
+          def save_metadata_bundle(plan: dict, chapters: list[tuple[float, str]], video_url: str = "") -> dict:
+              title = plan["seo_title"].strip()[:95]
+              if IS_SHORTS and "#shorts" not in title.lower():
+                  title = f"{title[:88]} #Shorts".strip()
+              description = build_full_seo_description(plan, chapters)
+              tags = [t.strip()[:30] for t in plan.get("tags", []) if t.strip()][:20]
+              cat_id = str(plan.get("category_id", "28"))
+              if not cat_id.isdigit():
+                  cat_id = "28"
+
+              export_payload = {
+                  **plan,
+                  "resolved_youtube_metadata": {
+                      "title": title,
+                      "description": description,
+                      "tags": tags,
+                      "category_id": cat_id,
+                      "privacy_status": PRIVACY_STATUS,
+                      "language": LANG,
+                      "video_url": video_url,
+                  },
+              }
+              (WORKDIR / "metadata.json").write_text(
+                  json.dumps(export_payload, ensure_ascii=False, indent=2), encoding="utf-8"
+              )
+              (WORKDIR / "youtube_seo.txt").write_text(
+                  f"TÍTULO:\n{title}\n\n"
+                  f"DESCRIPCIÓN:\n{description}\n\n"
+                  f"ETIQUETAS:\n{', '.join(tags)}\n\n"
+                  f"COMENTARIO FIJADO:\n{plan.get('pinned_comment', '').strip()}\n",
+                  encoding="utf-8",
+              )
+              log("Metadatos, descripción SEO, capítulos y etiquetas guardados localmente antes de subir.")
+              return export_payload["resolved_youtube_metadata"]
+
+
+          def publish_to_youtube(
+              youtube,
+              video_path: Path,
+              thumb_path: Path,
+              srt_path: Path,
+              plan: dict,
+              resolved_meta: dict,
+          ) -> str:
+              title = resolved_meta["title"]
+              description = resolved_meta["description"]
+              tags = resolved_meta["tags"]
+              cat_id = resolved_meta["category_id"]
+
+              body = {
+                  "snippet": {
+                      "title": title,
+                      "description": description,
+                      "tags": tags,
+                      "categoryId": cat_id,
+                      "defaultLanguage": LANG,
+                      "defaultAudioLanguage": LANG,
+                  },
+                  "status": {
+                      "privacyStatus": PRIVACY_STATUS,
+                      "selfDeclaredMadeForKids": False,
+                  },
+              }
+
+              log(f"Subiendo video a YouTube ({PRIVACY_STATUS}): {title}")
+              refresh_youtube_credentials(youtube)
+              media = MediaFileUpload(str(video_path), chunksize=16 * 1024 * 1024, resumable=True, mimetype="video/mp4")
+              req = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
+              response = None
+              retries = 0
+              while response is None:
+                  try:
+                      status, response = req.next_chunk(num_retries=5)
+                      retries = 0
+                      if status:
+                          log(f"Progreso subida: {int(status.progress() * 100)}%")
+                  except (BrokenPipeError, ConnectionResetError, OSError) as exc:
+                      retries += 1
+                      if retries > 3:
+                          raise
+                      log(f"Reintentando subida ({retries}/3) tras corte de red: {exc}")
+                      refresh_youtube_credentials(youtube)
+                      time.sleep(3 * retries)
+
+              video_id = response["id"]
+              log(f"Video publicado con ID: {video_id}")
+
+              if not IS_SHORTS:
+                  try:
+                      youtube.thumbnails().set(
+                          videoId=video_id,
+                          media_body=MediaFileUpload(str(thumb_path), mimetype="image/jpeg"),
+                      ).execute(num_retries=3)
+                      log("Miniatura personalizada aplicada correctamente.")
+                  except HttpError as exc:
+                      log(f"Aviso miniatura (puede requerir verificación telefónica en YouTube): {exc}")
+
+              try:
+                  youtube.captions().insert(
+                      part="snippet",
+                      body={
+                          "snippet": {
+                              "videoId": video_id,
+                              "language": LANG,
+                              "name": "Español" if LANG == "es" else "English",
+                              "isDraft": False,
+                          }
+                      },
+                      media_body=MediaFileUpload(str(srt_path), mimetype="application/octet-stream"),
+                  ).execute(num_retries=3)
+                  log("Subtítulos SRT subidos para SEO de YouTube.")
+              except HttpError as exc:
+                  log(f"Aviso subtítulos (requiere scope youtube.force-ssl): {exc}")
+
+              comment_text = plan.get("pinned_comment", "").strip()
+              if comment_text and PRIVACY_STATUS == "public":
+                  try:
+                      youtube.commentThreads().insert(
+                          part="snippet",
+                          body={
+                              "snippet": {
+                                  "videoId": video_id,
+                                  "topLevelComment": {
+                                      "snippet": {"textOriginal": comment_text}
+                                  },
+                              }
+                          },
+                      ).execute(num_retries=3)
+                      log("Comentario inicial publicado.")
+                  except HttpError as exc:
+                      log(f"Aviso comentario (requiere scope youtube.force-ssl): {exc}")
+
+              return video_id
+
+
+          def main() -> None:
+              log("=== INICIANDO PIPELINE PRO DE YOUTUBE ===")
+              youtube = get_youtube_service()
+              recent_titles = fetch_recent_channel_titles(youtube)
+              live_sources = gather_live_research(TOPIC, NICHE, LANG)
+
+              plan = generate_production_plan(
+                  topic=TOPIC,
+                  niche=NICHE,
+                  lang=LANG,
+                  is_shorts=IS_SHORTS,
+                  recent_titles=recent_titles,
+                  live_sources=live_sources,
+              )
+              log(f"Tema confirmado: {plan['chosen_topic']}")
+              log(f"Título SEO: {plan['seo_title']}")
+
+              scenes = plan.get("scenes", [])
+              if not scenes:
+                  raise RuntimeError("El guion generado no contiene escenas.")
+
+              used_video_ids: set[int] = set()
+              scene_records = []
+              global_cursor = 0.0
+
+              for idx, scene in enumerate(scenes, start=1):
+                  log(f"Produciendo escena {idx}/{len(scenes)}: {scene['chapter_label']}")
+                  audio_path, dur, cues = generate_scene_audio(idx, scene["narration"], LANG)
+                  video_path = build_scene_video_clip(
+                      idx=idx,
+                      duration=dur,
+                      query=scene["pixabay_query"],
+                      fallback_prompt=scene["fallback_image_prompt"],
+                      used_video_ids=used_video_ids,
+                  )
+                  scene_records.append({
+                      "chapter_label": scene["chapter_label"],
+                      "audio_path": audio_path,
+                      "video_path": video_path,
+                      "duration": dur,
+                      "global_start": global_cursor,
+                      "cues": cues,
+                  })
+                  global_cursor += dur
+
+              ass_path = WORKDIR / "subtitles.ass"
+              srt_path = WORKDIR / "subtitles.srt"
+              chapters = generate_subtitles_and_chapters(scene_records, ass_path, srt_path)
+
+              final_mp4 = WORKDIR / "final_youtube_video.mp4"
+              final_dur = assemble_final_video(scene_records, ass_path, final_mp4)
+              log(f"Video renderizado ({final_dur:.1f}s, {final_mp4.stat().st_size // (1024*1024)} MB)")
+
+              thumb_path = WORKDIR / "thumbnail.jpg"
+              create_professional_thumbnail(
+                  prompt=plan["thumbnail_image_prompt"],
+                  headline=plan["thumbnail_headline"],
+                  badge=plan["thumbnail_badge"],
+                  fallback_query=scenes[0]["pixabay_query"],
+                  out_thumb=thumb_path,
+              )
+
+              # Guardar metadatos, descripción completa, capítulos y etiquetas ANTES de subir
+              resolved_meta = save_metadata_bundle(plan, chapters)
+
+              video_url = "(Modo prueba / dry_run activo)"
+              if not DRY_RUN:
+                  if not youtube:
+                      raise RuntimeError("Faltan secretos YT_CLIENT_ID / YT_CLIENT_SECRET / YT_REFRESH_TOKEN.")
+                  video_id = publish_to_youtube(youtube, final_mp4, thumb_path, srt_path, plan, resolved_meta)
+                  video_url = f"https://www.youtube.com/watch?v={video_id}"
+                  save_metadata_bundle(plan, chapters, video_url=video_url)
+              else:
+                  log("Dry-run activo: se omite subida a YouTube.")
+
+              summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+              if summary_path:
+                  with open(summary_path, "a", encoding="utf-8") as sf:
+                      sf.write("## 🎬 Producción YouTube Completada\n\n")
+                      sf.write(f"- **URL:** {video_url}\n")
+                      sf.write(f"- **Título SEO:** {plan['seo_title']}\n")
+                      sf.write(f"- **Formato:** {VIDEO_FORMAT} ({final_dur:.1f}s)\n")
+                      sf.write(f"- **Visibilidad:** {PRIVACY_STATUS}\n")
+                      sf.write(f"- **Fuentes verificadas:** {len(plan.get('verified_sources', []))}\n")
+
+              log(f"=== FINALIZADO: {video_url} ===")
+
+
+          if __name__ == "__main__":
+              main()
+          EOF
+          python3 /tmp/yt_pipeline.py
+
+      - name: Guardar video, miniatura y metadatos como artefacto de Actions
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: youtube-production-${{ github.run_number }}
+          path: |
+            /tmp/yt_studio/final_youtube_video.mp4
+            /tmp/yt_studio/thumbnail.jpg
+            /tmp/yt_studio/subtitles.srt
+            /tmp/yt_studio/metadata.json
+            /tmp/yt_studio/youtube_seo.txt
+          retention-days: 7
+          if-no-files-found: ignore
